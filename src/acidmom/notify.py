@@ -6,6 +6,7 @@ import logging
 import os
 import smtplib
 import sqlite3
+from datetime import date, datetime, timedelta, timezone
 from email.message import EmailMessage
 
 log = logging.getLogger(__name__)
@@ -32,7 +33,7 @@ EVENT_PT = {
     "other": "outro",
 }
 ALERT_SEVERITIES = ("very_serious",)
-# Aviso imediato só para acidentes recentes; os mais antigos vão para o mapa e o relatório.
+# Aviso imediato só para acidentes recentes.
 ALERT_MAX_AGE_DAYS = 3
 SMTP_TIMEOUT = 60  # segundos
 
@@ -137,7 +138,7 @@ def send_alerts(conn: sqlite3.Connection) -> int:
         f"({','.join('?' * len(ALERT_SEVERITIES))}) "
         f"AND NOT COALESCE(cause_uncertain, 0) "
         # Sem data do acidente, não há aviso imediato: costuma ser caso antigo contado de novo
-        # (ex.: série "Real Life Incident" da Marine Insight). Fica no mapa e no relatório.
+        # (ex.: série "Real Life Incident" da Marine Insight). O registro fica no acervo.
         f"AND event_date IS NOT NULL AND event_date >= date('now', ?) ORDER BY created_at",
         (*ALERT_SEVERITIES, f"-{ALERT_MAX_AGE_DAYS} days"),
     ).fetchall()
@@ -150,21 +151,85 @@ def send_alerts(conn: sqlite3.Connection) -> int:
     return len(rows) + send_casualty_corrections(conn)
 
 
-def weekly_report(conn: sqlite3.Connection, days: int = 7) -> tuple[str, str, str]:
-    rows = conn.execute(
-        "SELECT * FROM incident WHERE created_at >= datetime('now', ?) "
-        "AND (event_date IS NULL OR event_date >= date('now', '-30 days')) ORDER BY "
-        "CASE severity WHEN 'very_serious' THEN 0 WHEN 'serious' THEN 1 WHEN 'less_serious' THEN 2 "
-        "WHEN 'marine_incident' THEN 3 ELSE 4 END, event_date DESC",
-        (f"-{days} days",),
+# O tipo vindo da extração é texto livre. Só conte rótulos que identificam carga;
+# "merchant ship", "ro-ro ferry" e valores vazios não distinguem carga de passageiros.
+_CARGO_TYPES = frozenset({
+    "bulk carrier", "bulk cargo ship", "cargo", "cargo ship", "cargo vessel",
+    "container ship", "container vessel", "containership", "general cargo",
+    "general cargo ship", "general cargo vessel", "dry cargo", "dry cargo ship",
+    "dry bulk carrier", "freighter", "freighter frachter", "frachter cargo ship",
+    "tanker", "oil tanker", "product tanker", "fuel tanker", "crude oil tanker",
+    "asphalt tanker", "chemical tanker", "supertanker", "gas carrier", "lpg carrier",
+    "lng carrier", "lpg tanker", "lng tanker", "tanker lpg", "tanker lng",
+    "car carrier", "vehicle carrier", "ro ro cargo ship", "ro ro cargo vessel",
+    "roro cargo ship", "roro cargo vessel", "pcc", "pctc",
+})
+_NON_CARGO_TYPES = frozenset({
+    "cruise ship", "cruise vessel", "passenger ship", "passenger vessel",
+    "passenger ferry", "fishing vessel", "fishing boat", "yacht",
+})
+
+
+def _weekly_type(value: str | None) -> str:
+    key = " ".join("".join(c if c.isalnum() else " " for c in (value or "").casefold()).split())
+    if key in _CARGO_TYPES:
+        return "cargo"
+    if key in _NON_CARGO_TYPES:
+        return "non_cargo"
+    return "unknown"
+
+
+def weekly_report(
+    conn: sqlite3.Connection, days: int = 7, *, as_of: date | None = None,
+) -> tuple[str, str, str]:
+    """Relata ocorrências pela data do fato; cadastro só delimita pendências sem data."""
+    if days < 1:
+        raise ValueError("days deve ser positivo")
+    today = as_of if as_of is not None else datetime.now(timezone.utc).date()
+    first = today - timedelta(days=days - 1)
+    valid_date = "date(event_date, '+0 days') = event_date"
+    candidates = conn.execute(
+        f"SELECT *, COALESCE({valid_date}, 0) AS valid_date FROM incident "
+        f"WHERE (({valid_date}) AND event_date BETWEEN ? AND ?) "
+        f"OR ((NOT COALESCE({valid_date}, 0)) AND date(created_at) BETWEEN ? AND ?) "
+        "ORDER BY CASE severity WHEN 'very_serious' THEN 0 WHEN 'serious' THEN 1 "
+        "WHEN 'less_serious' THEN 2 WHEN 'marine_incident' THEN 3 ELSE 4 END, event_date DESC, id",
+        (first.isoformat(), today.isoformat(), first.isoformat(), today.isoformat()),
     ).fetchall()
+    rows = []
+    undated = unclassified = 0
+    for row in candidates:
+        kind = _weekly_type(row["vessel_type"])
+        if kind == "non_cargo":
+            continue
+        if not row["valid_date"]:
+            undated += 1
+        elif kind == "unknown":
+            unclassified += 1
+        else:
+            rows.append(row)
+
     subject = f"[Acid Mom] Relatório semanal: {len(rows)} acidente(s) de carga nos últimos {days} dias"
-    if not rows:
-        return subject, "Nenhum acidente registrado no período.", "<p>Nenhum acidente registrado no período.</p>"
-    parts = [format_incident(conn, row) for row in rows]
-    reg_text, reg_html = _regions_summary(rows)
-    return (subject, reg_text + "\n\n" + "\n\n".join(p[0] for p in parts),
-            reg_html + "<hr>" + "<hr>".join(p[1] for p in parts))
+    period = f"Datas de ocorrência: {first:%d/%m/%Y} a {today:%d/%m/%Y} (calendário UTC)."
+    if rows:
+        parts = [format_incident(conn, row) for row in rows]
+        reg_text, reg_html = _regions_summary(rows)
+        body_text = reg_text + "\n\n" + "\n\n".join(p[0] for p in parts)
+        body_html = reg_html + "<hr>" + "<hr>".join(p[1] for p in parts)
+    else:
+        body_text = "Nenhum acidente de carga identificado no período."
+        body_html = f"<p>{body_text}</p>"
+
+    text = period + "\n\n" + body_text
+    html_body = f"<p>{period}</p>" + body_html
+    if undated or unclassified:
+        pending = (
+            f"Fora da contagem: {undated} registro(s) cadastrado(s) no período sem data válida de ocorrência; "
+            f"{unclassified} ocorrência(s) no período sem tipo de carga identificado."
+        )
+        text += "\n\n" + pending
+        html_body += f"<p>{pending}</p>"
+    return subject, text, html_body
 
 
 def _regions_summary(rows: list[sqlite3.Row]) -> tuple[str, str]:
