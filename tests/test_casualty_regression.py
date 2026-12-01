@@ -115,7 +115,7 @@ def test_map_and_weekly_expose_history_and_current_status():
     conn = setup()
     add(conn, 2, "2026-11-11T12:00:00Z", **correction())
     # This formatting test should not expire as the real clock advances.
-    conn.execute("UPDATE incident SET event_date=date('now')")
+    conn.execute("UPDATE incident SET event_date=date('now'), vessel_type='cargo ship'")
     row = incidents_for_map(conn)[0]
     assert "histórico" in row["summary"] and "none remain missing" in row["summary"]
     assert "0 desaparecido" in row["victims"]
