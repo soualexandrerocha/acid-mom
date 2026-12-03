@@ -6,6 +6,7 @@
     acidmom rodar       coletar + processar + avisar + mapa (o que o agendador chama)
     acidmom semanal     envia o relatório dos últimos 7 dias
     acidmom mapa        gera a página do mapa (site/index.html)
+    acidmom reler       devolve para a fila os itens que deram erro desde --desde e faz uma rodada
 """
 
 import argparse
@@ -23,6 +24,9 @@ log = logging.getLogger("acidmom")
 
 # Código de saída quando só o e-mail falhou: o banco e o mapa foram atualizados mesmo assim.
 EXIT_EMAIL_FAILED = 3
+# Código de saída quando a chave da Anthropic foi recusada: as notícias ficam na fila ("new")
+# e são lidas quando a chave for trocada. O banco e o mapa foram atualizados mesmo assim.
+EXIT_API_KEY_FAILED = 4
 
 # Itens publicados há mais tempo que isso não são acidentes novos (ex.: avisos náuticos antigos ainda ativos).
 MAX_AGE = timedelta(days=30)
@@ -47,6 +51,20 @@ def _judge(client, mention: dict, candidates: list) -> int | None:
         return None
 
 
+class ApiKeyRejected(Exception):
+    """A Anthropic recusou a chave (401/403). Nada mais é lido nesta rodada."""
+
+
+def cmd_requeue(conn, since: str) -> int:
+    """Devolve para a fila os itens que deram erro de leitura desde a data dada (AAAA-MM-DD)."""
+    n = conn.execute(
+        "UPDATE source_item SET status = 'new' WHERE status = 'error' AND collected_at >= ?", (since,)
+    ).rowcount
+    conn.commit()
+    log.info("Itens com erro desde %s devolvidos para a fila: %d", since, n)
+    return n
+
+
 def cmd_process(conn, limit: int) -> None:
     if not os.environ.get("ANTHROPIC_API_KEY"):
         log.warning("ANTHROPIC_API_KEY não configurada; os itens coletados ficam para a próxima rodada.")
@@ -67,6 +85,10 @@ def cmd_process(conn, limit: int) -> None:
             client = client or anthropic.Anthropic()
             try:
                 data = extract.extract(client, row["title"], row["body"], row["source"], row["published_at"])
+            except (anthropic.AuthenticationError, anthropic.PermissionDeniedError) as exc:
+                # Chave inválida ou revogada: o item continua na fila, para não se perder.
+                log.info("Processados %d itens antes da recusa da chave: %s", sum(counts.values()), counts)
+                raise ApiKeyRejected(str(exc)) from exc
             except anthropic.APIError as exc:
                 log.warning("Erro na API para o item %d: %s", row["id"], exc)
                 data = None
@@ -97,20 +119,36 @@ def cmd_weekly(conn) -> None:
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="acidmom", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("comando", choices=["coletar", "processar", "avisar", "rodar", "semanal", "mapa"])
+    parser.add_argument("comando", choices=["coletar", "processar", "avisar", "rodar", "semanal", "mapa", "reler"])
     parser.add_argument("--banco", default="data/acidmom.sqlite", help="arquivo do banco SQLite")
     parser.add_argument("--fontes", default="fontes.toml", help="arquivo de configuração das fontes")
     parser.add_argument("--site", default="site", help="pasta onde a página do mapa é gerada")
     parser.add_argument("--limite", type=int, default=300, help="máximo de itens processados por vez")
+    parser.add_argument("--desde", default="2026-11-26",
+                        help="para 'reler': data (AAAA-MM-DD) a partir da qual os itens com erro voltam à fila")
     args = parser.parse_args(argv)
+    if args.comando == "reler":
+        # "reler" é uma rodada normal que antes devolve para a fila os itens com erro.
+        args.comando = "rodar"
+        requeue_since = args.desde
+    else:
+        requeue_since = None
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     conn = db.connect(args.banco)
+    if requeue_since:
+        cmd_requeue(conn, requeue_since)
     if args.comando in ("coletar", "rodar"):
         with open(args.fontes, "rb") as f:
             cmd_collect(conn, tomllib.load(f))
+    api_key_failed = False
     if args.comando in ("processar", "rodar"):
-        cmd_process(conn, args.limite)
+        try:
+            cmd_process(conn, args.limite)
+        except ApiKeyRejected as exc:
+            log.error("CHAVE DA ANTHROPIC RECUSADA (%s). As notícias ficam na fila e serão lidas "
+                      "quando o segredo ANTHROPIC_API_KEY for trocado.", exc)
+            api_key_failed = True
     email_failed = False
     if args.comando in ("avisar", "rodar", "semanal"):
         # Uma falha no e-mail (ex.: senha do Gmail trocada) não pode impedir de gerar o mapa nem de
@@ -126,6 +164,8 @@ def main(argv: list[str] | None = None) -> None:
             email_failed = True
     if args.comando in ("mapa", "rodar"):
         log.info("Mapa gerado em %s", site.build_page(conn, args.site))
+    if api_key_failed:
+        sys.exit(EXIT_API_KEY_FAILED)
     if email_failed:
         sys.exit(EXIT_EMAIL_FAILED)
 

@@ -12,7 +12,7 @@ on:
       comando:
         description: "Comando a rodar"
         type: choice
-        options: [rodar, semanal]
+        options: [rodar, semanal, reler]
         default: rodar
 
 permissions:
@@ -50,6 +50,7 @@ jobs:
 
       # Se só o e-mail falhar, o programa termina com o código 3: a rodada segue para guardar
       # o banco e publicar o mapa, e o último passo ("Conferir o e-mail") marca a rodada como falha.
+      # Com a chave da Anthropic recusada, o código é 4 e o passo "Conferir a chave" faz o mesmo.
       - name: Rodar
         id: rodar
         env:
@@ -71,6 +72,11 @@ jobs:
           if [ "$status" -eq 3 ]; then
             echo "::error::Falha no envio de e-mail. Banco e mapa serão atualizados mesmo assim."
             echo "email_falhou=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$status" -eq 4 ]; then
+            echo "::error::A Anthropic recusou a chave. As notícias ficam na fila; banco e mapa serão atualizados mesmo assim."
+            echo "chave_falhou=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           exit "$status"
@@ -110,6 +116,14 @@ jobs:
         if: steps.rodar.outputs.email_falhou == 'true'
         run: |
           echo "::error::O e-mail não saiu nesta rodada (veja o passo Rodar). Confira o segredo SMTP_PASSWORD."
+          exit 1
+
+      # Deixa a rodada vermelha quando a chave da Anthropic foi recusada: sem isso, a coleta segue
+      # verde e nenhuma notícia é lida (foi o que aconteceu de 26/11 a 2/12/2026).
+      - name: Conferir a chave da Anthropic
+        if: steps.rodar.outputs.chave_falhou == 'true'
+        run: |
+          echo "::error::A Anthropic recusou a chave (veja o passo Rodar). Troque o segredo ANTHROPIC_API_KEY."
           exit 1
 
   # Espera até o minuto 17 da hora seguinte e dispara a próxima rodada, a não ser que já haja
