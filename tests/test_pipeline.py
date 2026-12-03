@@ -268,3 +268,58 @@ def test_send_email_counts_as_sent_when_only_quit_fails(monkeypatch):
     for k, v in {"SMTP_HOST": "h", "EMAIL_TO": "a@b", "SMTP_USER": "u", "SMTP_PASSWORD": "p"}.items():
         monkeypatch.setenv(k, v)
     assert notify.send_email("assunto", "texto", "<p>html</p>") is True
+
+
+class RejectingClient:
+    """Cliente falso que responde como a Anthropic com chave inválida (401)."""
+
+    def __init__(self):
+        self.calls = 0
+        self.beta = SimpleNamespace(messages=SimpleNamespace(create=self._create))
+
+    def _create(self, **kwargs):
+        import anthropic
+        import httpx
+        self.calls += 1
+        request = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+        response = httpx.Response(401, request=request)
+        raise anthropic.AuthenticationError("invalid x-api-key", response=response, body=None)
+
+
+def test_rejected_api_key_keeps_items_in_queue(monkeypatch):
+    import pytest
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "chave-revogada")
+    client = RejectingClient()
+    monkeypatch.setattr(cli.anthropic, "Anthropic", lambda: client)
+    conn = db.connect(":memory:")
+    db.save_items(conn, [db.SourceItem("B", f"https://b/{i}", "Bulk carrier runs aground") for i in range(3)])
+    with pytest.raises(cli.ApiKeyRejected):
+        cli.cmd_process(conn, limit=10)
+    assert client.calls == 1  # para na primeira recusa, sem gastar chamadas
+    statuses = [r[0] for r in conn.execute("SELECT status FROM source_item")]
+    assert statuses == ["new", "new", "new"]
+
+
+def test_requeue_returns_errors_since_date():
+    conn = db.connect(":memory:")
+    db.save_items(conn, [db.SourceItem("B", f"https://b/{i}", "Bulk carrier aground") for i in range(3)])
+    conn.execute("UPDATE source_item SET status = 'error'")
+    conn.execute("UPDATE source_item SET collected_at = '2026-11-20 10:00:00' WHERE id = 1")
+    conn.execute("UPDATE source_item SET collected_at = '2026-11-27 10:00:00' WHERE id IN (2, 3)")
+    conn.execute("UPDATE source_item SET status = 'extracted' WHERE id = 3")
+    assert cli.cmd_requeue(conn, "2026-11-26") == 1
+    statuses = dict(conn.execute("SELECT id, status FROM source_item"))
+    assert statuses == {1: "error", 2: "new", 3: "extracted"}
+
+
+def test_main_exits_4_when_key_rejected(monkeypatch, tmp_path):
+    import pytest
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "chave-revogada")
+    monkeypatch.setattr(cli.anthropic, "Anthropic", RejectingClient)
+    banco = tmp_path / "b.sqlite"
+    conn = db.connect(str(banco))
+    db.save_items(conn, [db.SourceItem("B", "https://b/1", "Bulk carrier runs aground")])
+    conn.close()
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["processar", "--banco", str(banco)])
+    assert exc.value.code == cli.EXIT_API_KEY_FAILED
