@@ -12,7 +12,7 @@ on:
       comando:
         description: "Comando a rodar"
         type: choice
-        options: [rodar, semanal, reler]
+        options: [rodar, semanal, reler, reagrupar-teste, reagrupar]
         default: rodar
 
 permissions:
