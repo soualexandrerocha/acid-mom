@@ -59,7 +59,7 @@ Sem as variáveis de e-mail configuradas, os e-mails aparecem só no log, sem en
 | `src/acidmom/collectors.py` | Baixa e lê cada fonte |
 | `src/acidmom/extract.py` | Filtro por palavras-chave e leitura com o Claude |
 | `src/acidmom/revisao.py` | Revisão ortográfica dos resumos |
-| `src/acidmom/dedup.py` | Junta notícias do mesmo acidente |
+| `src/acidmom/dedup.py` | Junta notícias do mesmo acidente (e `acidmom reagrupar` junta repetições antigas) |
 | `src/acidmom/notify.py` | Aviso imediato e relatório semanal |
 | `src/acidmom/db.py` | Banco de dados |
 | `.github/workflows/rastreador.yml` | Agendamento |
