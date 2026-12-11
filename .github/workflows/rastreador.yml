@@ -113,7 +113,7 @@ jobs:
 
       # Deixa a rodada vermelha no GitHub quando o e-mail falhou, para a falha não passar despercebida.
       - name: Conferir o e-mail
-        if: steps.rodar.outputs.email_falhou == 'true'
+        if: ${{ !cancelled() && steps.rodar.outputs.email_falhou == 'true' }}
         run: |
           echo "::error::O e-mail não saiu nesta rodada (veja o passo Rodar). Confira o segredo SMTP_PASSWORD."
           exit 1
@@ -121,7 +121,7 @@ jobs:
       # Deixa a rodada vermelha quando a chave da Anthropic foi recusada: sem isso, a coleta segue
       # verde e nenhuma notícia é lida (foi o que aconteceu de 26/11 a 2/12/2026).
       - name: Conferir a chave da Anthropic
-        if: steps.rodar.outputs.chave_falhou == 'true'
+        if: ${{ !cancelled() && steps.rodar.outputs.chave_falhou == 'true' }}
         run: |
           echo "::error::A Anthropic recusou a chave (veja o passo Rodar). Troque o segredo ANTHROPIC_API_KEY."
           exit 1
