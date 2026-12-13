@@ -7,6 +7,8 @@
     acidmom semanal     envia o relatório dos últimos 7 dias
     acidmom mapa        gera a página do mapa (site/index.html)
     acidmom reler       devolve para a fila os itens que deram erro desde --desde e faz uma rodada
+    acidmom reagrupar-teste  mostra quais acidentes desde --desde são repetições, sem mudar nada
+    acidmom reagrupar   junta essas repetições no banco e refaz o mapa
 """
 
 import argparse
@@ -98,6 +100,8 @@ def cmd_process(conn, limit: int) -> None:
                 status = "not_relevant"
             else:
                 data["summary_pt"] = revisao.revisar(data["summary_pt"])
+                # A data da notícia ajuda o juiz a ligar manchetes sem nome nem data do acidente.
+                data["published_at"] = row["published_at"]
                 mention_id = db.save_mention(conn, row["id"], data)
                 _, is_new = dedup.attach(conn, mention_id, data, judge=lambda m, c: _judge(client, m, c))
                 counts["new_incidents"] += is_new
@@ -106,6 +110,50 @@ def cmd_process(conn, limit: int) -> None:
         conn.execute("UPDATE source_item SET status = ? WHERE id = ?", (status, row["id"]))
         conn.commit()
     log.info("Processados %d itens: %s", len(rows), counts)
+
+
+def cmd_regroup(conn, since: str, apply: bool) -> int:
+    """Junta acidentes repetidos registrados desde a data dada (AAAA-MM-DD).
+
+    Cada acidente, do mais antigo para o mais novo, é comparado só com os registrados antes dele,
+    pelas mesmas regras e pelo mesmo juiz de uma rodada normal. Sem apply, tudo é desfeito no fim:
+    serve para conferir a lista antes de mudar o banco.
+    """
+    client = anthropic.Anthropic() if os.environ.get("ANTHROPIC_API_KEY") else None
+    if client is None:
+        log.warning("ANTHROPIC_API_KEY não configurada: só as regras, sem a segunda opinião do Claude.")
+    ids = [r["id"] for r in conn.execute(
+        "SELECT id FROM incident WHERE created_at >= ? ORDER BY id", (since,))]
+    merged = 0
+    for incident_id in ids:
+        first = conn.execute(
+            "SELECT m.data, s.published_at FROM incident_mention im JOIN mention m ON m.id = im.mention_id "
+            "LEFT JOIN source_item s ON s.id = m.source_item_id WHERE im.incident_id = ? ORDER BY m.id LIMIT 1",
+            (incident_id,)).fetchone()
+        if first is None:
+            continue
+        mention = dedup._report(first["data"], first["published_at"])
+        match = dedup.find_match(conn, mention, before_id=incident_id)
+        if not match and client:
+            candidates = dedup.judge_candidates(conn, mention, before_id=incident_id)
+            if candidates:
+                chosen = _judge(client, mention, candidates)
+                if chosen in {row["id"] for row in candidates}:
+                    match = (chosen, dedup.JUDGE_SCORE)
+        if match:
+            row = conn.execute("SELECT vessel_name, location, summary FROM incident WHERE id = ?",
+                               (incident_id,)).fetchone()
+            log.info("%s #%d em #%d: %s | %s", "Juntado" if apply else "Juntaria", incident_id, match[0],
+                     row["vessel_name"] or row["location"] or "-", (row["summary"] or "")[:100])
+            dedup.merge_incidents(conn, incident_id, match[0])
+            merged += 1
+    log.info("Reagrupamento desde %s: %d de %d acidentes eram repetições%s", since, merged, len(ids),
+             "" if apply else " (teste: nada foi gravado)")
+    if apply:
+        conn.commit()
+    else:
+        conn.rollback()
+    return merged
 
 
 def cmd_alert(conn) -> None:
@@ -119,18 +167,20 @@ def cmd_weekly(conn) -> None:
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="acidmom", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("comando", choices=["coletar", "processar", "avisar", "rodar", "semanal", "mapa", "reler"])
+    parser.add_argument("comando", choices=["coletar", "processar", "avisar", "rodar", "semanal", "mapa", "reler",
+                                             "reagrupar-teste", "reagrupar"])
     parser.add_argument("--banco", default="data/acidmom.sqlite", help="arquivo do banco SQLite")
     parser.add_argument("--fontes", default="fontes.toml", help="arquivo de configuração das fontes")
     parser.add_argument("--site", default="site", help="pasta onde a página do mapa é gerada")
     parser.add_argument("--limite", type=int, default=300, help="máximo de itens processados por vez")
-    parser.add_argument("--desde", default="2026-11-26",
-                        help="para 'reler': data (AAAA-MM-DD) a partir da qual os itens com erro voltam à fila")
+    parser.add_argument("--desde", default=None,
+                        help="para 'reler': data (AAAA-MM-DD) a partir da qual os itens com erro voltam à fila (padrão 2026-11-26); "
+                             "para 'reagrupar': data a partir da qual os acidentes são revistos (padrão 2026-11-17)")
     args = parser.parse_args(argv)
     if args.comando == "reler":
         # "reler" é uma rodada normal que antes devolve para a fila os itens com erro.
         args.comando = "rodar"
-        requeue_since = args.desde
+        requeue_since = args.desde or "2026-11-26"
     else:
         requeue_since = None
 
@@ -138,6 +188,13 @@ def main(argv: list[str] | None = None) -> None:
     conn = db.connect(args.banco)
     if requeue_since:
         cmd_requeue(conn, requeue_since)
+    if args.comando in ("reagrupar-teste", "reagrupar"):
+        # Desde 17/11/2026 (PR #15) as manchetes sem nome nem data deixaram de ser juntadas.
+        since = args.desde or "2026-11-17"
+        cmd_regroup(conn, since, apply=args.comando == "reagrupar")
+        if args.comando == "reagrupar":
+            log.info("Mapa gerado em %s", site.build_page(conn, args.site))
+        return
     if args.comando in ("coletar", "rodar"):
         with open(args.fontes, "rb") as f:
             cmd_collect(conn, tomllib.load(f))

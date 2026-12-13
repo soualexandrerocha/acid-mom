@@ -24,15 +24,37 @@ SAME_NAME_DATE_WINDOW_DAYS = 10
 JUDGE_MAX_DISTANCE_KM = 1500
 JUDGE_MAX_CANDIDATES = 15
 JUDGE_SCORE = 0.8
+# Manchetes sem nome descrevem o mesmo naufrágio com palavras diferentes ("afundou", "virou",
+# "acidente"): para o juiz, tipos da mesma família podem ser o mesmo evento. "other" entra em todas.
+EVENT_FAMILIES = (
+    {"flooding_foundering", "capsizing", "hull_failure", "other"},
+    {"grounding", "contact", "collision", "other"},
+    {"fire_explosion", "other"},
+)
 
 SEVERITY_RANK = {"unknown": 0, "marine_incident": 1, "less_serious": 2, "serious": 3, "very_serious": 4}
 VESSEL_PREFIXES = re.compile(r"^(mv|m/v|mt|m/t|ms|m/s|sv|lng|lpg|navio)\s+", re.IGNORECASE)
 
 
+# Cirílico e grego viram letras latinas ("Кайрос" -> "kairos"), para comparar com o nome em
+# inglês. Antes eram apagados, e "Кайрос" nunca casava nem com outro "Кайрос" (lote de 3/12/2026).
+_TRANSLIT = str.maketrans({
+    "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e", "ж": "zh", "з": "z",
+    "и": "i", "й": "i", "к": "k", "л": "l", "м": "m", "н": "n", "о": "o", "п": "p", "р": "r",
+    "с": "s", "т": "t", "у": "u", "ф": "f", "х": "kh", "ц": "ts", "ч": "ch", "ш": "sh",
+    "щ": "shch", "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya", "і": "i", "ї": "i",
+    "є": "e", "ґ": "g", "α": "a", "β": "v", "γ": "g", "δ": "d", "ε": "e", "ζ": "z", "η": "i",
+    "θ": "th", "ι": "i", "κ": "k", "λ": "l", "μ": "m", "ν": "n", "ξ": "x", "ο": "o", "π": "p",
+    "ρ": "r", "σ": "s", "ς": "s", "τ": "t", "υ": "y", "φ": "f", "χ": "ch", "ψ": "ps", "ω": "o",
+})
+
+
 def normalize_name(name: str) -> str:
-    name = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode().lower().strip()
+    name = unicodedata.normalize("NFKD", name.lower())
+    name = "".join(ch for ch in name if not unicodedata.combining(ch)).translate(_TRANSLIT).strip()
     name = VESSEL_PREFIXES.sub("", name)
-    return re.sub(r"[^a-z0-9]+", " ", name).strip()
+    # Outras escritas (chinês, japonês, coreano) ficam como estão: comparam-se entre si.
+    return re.sub(r"[\W_]+", " ", name).strip()
 
 
 def _parse_date(value: str | None) -> date | None:
@@ -99,12 +121,31 @@ def match_score(mention: dict, incident: sqlite3.Row) -> float:
     return best
 
 
+def _report(data: str, published_at: str | None) -> dict:
+    """Dados da menção com a data de publicação da notícia (as menções antigas não a guardavam)."""
+    report = json.loads(data)
+    if published_at and not report.get("published_at"):
+        report["published_at"] = published_at
+    return report
+
+
 def _linked_reports(conn, incident_id):
     rows = conn.execute(
-        "SELECT m.data FROM mention m JOIN incident_mention im ON im.mention_id = m.id "
-        "WHERE im.incident_id = ? ORDER BY m.id", (incident_id,)
+        "SELECT m.data, s.published_at FROM mention m JOIN incident_mention im ON im.mention_id = m.id "
+        "LEFT JOIN source_item s ON s.id = m.source_item_id WHERE im.incident_id = ? ORDER BY m.id",
+        (incident_id,),
     ).fetchall()
-    return [json.loads(row["data"]) for row in rows]
+    return [_report(row["data"], row["published_at"]) for row in rows]
+
+
+def reference_date(mention: dict) -> date:
+    """Data em torno da qual procurar: a do acidente; sem ela, a da notícia; sem ela, hoje."""
+    return (_parse_date(mention.get("event_date")) or _parse_date(mention.get("published_at"))
+            or date.today())
+
+
+def same_family(a: str | None, b: str | None) -> bool:
+    return a == b or any(a in family and b in family for family in EVENT_FAMILIES)
 
 
 def _with_history(conn, row, reports=None):
@@ -119,7 +160,7 @@ def _with_history(conn, row, reports=None):
     result["vessels"] = vessels
     result["reports"] = [{k: (r.get(k)[:2000] if isinstance(r.get(k), str) else r.get(k)) for k in (
         "vessels", "event_date", "event_date_basis", "event_date_evidence",
-        "location", "summary_pt", "evidence", "dead", "missing", "injured")}
+        "location", "summary_pt", "evidence", "dead", "missing", "injured", "published_at")}
         for r in reports[-5:]]
     return result
 
@@ -178,14 +219,20 @@ def reconciled_event_date(conn, row, mention):
     return old
 
 
-def find_match(conn: sqlite3.Connection, mention: dict) -> tuple[int, float] | None:
+def _before(before_id: int | None) -> tuple[str, tuple]:
+    """Filtro para o reagrupamento: só acidentes registrados antes deste."""
+    return (" AND id < ?", (before_id,)) if before_id else ("", ())
+
+
+def find_match(conn: sqlite3.Connection, mention: dict, before_id: int | None = None) -> tuple[int, float] | None:
     """Procura um acidente compatível entre os recentes. Devolve (id, escore) ou None."""
-    ref = _parse_date(mention.get("event_date")) or date.today()
+    ref = reference_date(mention)
     since = (ref - timedelta(days=SAME_NAME_DATE_WINDOW_DAYS + 3)).isoformat()
     until = (ref + timedelta(days=SAME_NAME_DATE_WINDOW_DAYS)).isoformat()
+    extra, args = _before(before_id)
     rows = conn.execute(
-        "SELECT * FROM incident WHERE COALESCE(event_date, substr(created_at, 1, 10)) BETWEEN ? AND ?",
-        (since, until),
+        "SELECT * FROM incident WHERE COALESCE(event_date, substr(created_at, 1, 10)) BETWEEN ? AND ?" + extra,
+        (since, until, *args),
     ).fetchall()
     # Batch historical identity lookup rather than one query per incident.
     histories = {row["id"]: [] for row in rows}
@@ -193,11 +240,12 @@ def find_match(conn: sqlite3.Connection, mention: dict) -> tuple[int, float] | N
     for start in range(0, len(ids), 500):
         batch = ids[start:start + 500]
         for linked in conn.execute(
-            "SELECT im.incident_id, m.data FROM mention m JOIN incident_mention im "
-            "ON im.mention_id = m.id WHERE im.incident_id IN (" + ",".join("?" for _ in batch) + ") ORDER BY m.id",
+            "SELECT im.incident_id, m.data, s.published_at FROM mention m JOIN incident_mention im "
+            "ON im.mention_id = m.id LEFT JOIN source_item s ON s.id = m.source_item_id "
+            "WHERE im.incident_id IN (" + ",".join("?" for _ in batch) + ") ORDER BY m.id",
             batch,
         ):
-            histories[linked["incident_id"]].append(json.loads(linked["data"]))
+            histories[linked["incident_id"]].append(_report(linked["data"], linked["published_at"]))
     scored = [(row["id"], max(match_score(mention, view)
                               for view in _participant_views(_with_history(conn, row, histories[row["id"]]))))
               for row in rows]
@@ -205,22 +253,30 @@ def find_match(conn: sqlite3.Connection, mention: dict) -> tuple[int, float] | N
     return max(scored, key=lambda s: s[1]) if scored else None
 
 
-def judge_candidates(conn: sqlite3.Connection, mention: dict) -> list[dict]:
+def judge_candidates(conn: sqlite3.Connection, mention: dict, before_id: int | None = None) -> list[dict]:
     """Acidentes que podem ser o mesmo evento, mas que as regras não conseguem decidir.
 
     Caso típico: notícias em vários idiomas sobre o mesmo naufrágio, sem o nome do navio
     e com lugares vagos ("Mar Mediterrâneo", "ao largo de Chipre").
     """
-    ref = _parse_date(mention.get("event_date")) or date.today()
+    ref = reference_date(mention)
     since = (ref - timedelta(days=SAME_NAME_DATE_WINDOW_DAYS)).isoformat()
     until = (ref + timedelta(days=SAME_NAME_DATE_WINDOW_DAYS)).isoformat()
-    rows = conn.execute(
-        """SELECT * FROM incident WHERE event_type = ?
-               AND COALESCE(event_date, substr(created_at, 1, 10)) BETWEEN ? AND ?
-           ORDER BY id DESC""",
-        (mention.get("event_type"), since, until),
-    ).fetchall()
     named = any(v.get("name") for v in mention.get("vessels", []))
+    # Com nome, só o mesmo tipo de evento; manchete sem nome aceita tipos da mesma família.
+    types = (sorted({mention.get("event_type")}) if named else
+             sorted(set().union(*(f for f in EVENT_FAMILIES if mention.get("event_type") in f))
+                    or {mention.get("event_type")}))
+    extra, args = _before(before_id)
+    rows = conn.execute(
+        f"""SELECT * FROM incident WHERE event_type IN ({",".join("?" * len(types))})
+               AND COALESCE(event_date, substr(created_at, 1, 10)) BETWEEN ? AND ?{extra}
+           ORDER BY id DESC""",
+        (*types, since, until, *args),
+    ).fetchall()
+    # Mesmo país primeiro: num lote grande, os 15 mais recentes podem ser todos de outro acidente.
+    country = normalize_name(mention.get("country") or "")
+    rows = sorted(rows, key=lambda r: not country or normalize_name(r["country"] or "") != country)
     out = []
     for row in rows:
         row = _with_history(conn, row)
@@ -296,6 +352,36 @@ def merge_into(conn: sqlite3.Connection, incident_id: int, mention: dict) -> Non
          row["pollution"] if row["pollution"] is not None else mention.get("pollution"),
          incident_id),
     )
+
+
+def merge_incidents(conn: sqlite3.Connection, source_id: int, target_id: int) -> None:
+    """Junta o acidente source_id no target_id (registrado antes) e apaga o source_id.
+
+    As menções passam para o alvo e completam os campos vazios dele. Mortos e feridos: vale o
+    maior número. Desaparecidos e resgatados podem ter baixado com evidência (PR #15): vale o
+    do alvo e, se ele não tiver, o do outro. Se qualquer um dos dois já foi avisado, o alvo conta como avisado,
+    para o mesmo acidente não gerar outro e-mail.
+    """
+    source = conn.execute("SELECT * FROM incident WHERE id = ?", (source_id,)).fetchone()
+    target = conn.execute("SELECT * FROM incident WHERE id = ?", (target_id,)).fetchone()
+    for report in _linked_reports(conn, source_id):
+        merge_into(conn, target_id, report)
+    numbers = {}
+    for key in ("dead", "missing", "injured", "rescued"):
+        values = [v for v in (target[key], source[key]) if v is not None]
+        if key in ("dead", "injured"):
+            numbers[key] = max(values) if values else None
+        else:
+            numbers[key] = target[key] if target[key] is not None else source[key]
+    sent = [v for v in (target["alert_sent_at"], source["alert_sent_at"]) if v]
+    conn.execute(
+        "UPDATE incident SET dead = ?, missing = ?, injured = ?, rescued = ?, alert_sent_at = ?, "
+        "summary = COALESCE(NULLIF(summary, ''), ?) WHERE id = ?",
+        (*numbers.values(), min(sent) if sent else None, source["summary"], target_id),
+    )
+    conn.execute("UPDATE incident_mention SET incident_id = ? WHERE incident_id = ?", (target_id, source_id))
+    conn.execute("UPDATE casualty_revision SET incident_id = ? WHERE incident_id = ?", (target_id, source_id))
+    conn.execute("DELETE FROM incident WHERE id = ?", (source_id,))
 
 
 def attach(conn: sqlite3.Connection, mention_id: int, mention: dict, judge=None) -> tuple[int, bool]:
