@@ -68,6 +68,13 @@ CREATE TABLE IF NOT EXISTS incident_mention (
     match_score REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS incident_mention_incident_idx ON incident_mention(incident_id);
+
+-- Uma linha por semana (segunda-feira da semana, AAAA-MM-DD) em que o relatório semanal saiu.
+-- Evita mandar o relatório duas vezes quando o GitHub atrasa o agendamento.
+CREATE TABLE IF NOT EXISTS weekly_sent (
+    week TEXT PRIMARY KEY,
+    sent_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
 """
 
 
@@ -89,7 +96,16 @@ def connect(path: str | Path) -> sqlite3.Connection:
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
+    new_weekly_table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='weekly_sent'").fetchone() is None
     conn.executescript(SCHEMA)
+    if new_weekly_table:
+        # Banco que já existia antes desta tabela: o relatório da semana corrente já saiu pelo
+        # agendamento antigo, a não ser que hoje seja segunda. Marca a semana para não repetir.
+        conn.execute("""INSERT OR IGNORE INTO weekly_sent (week)
+            SELECT date('now', 'weekday 1', '-7 days')
+            WHERE strftime('%w', 'now') != '1' AND EXISTS (SELECT 1 FROM source_item)""")
+        conn.commit()
     # Bancos mais antigos não têm as colunas acrescentadas depois.
     columns = {row["name"] for row in conn.execute("PRAGMA table_info(incident)")}
     for column in ("coords_approx", "cause_uncertain"):
