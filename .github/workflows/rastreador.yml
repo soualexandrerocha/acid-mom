@@ -5,8 +5,10 @@ on:
     # Minuto 17, e não 0: na virada da hora o GitHub fica sobrecarregado e atrasa ou pula rodadas.
     # O GitHub atrasa ou pula agendamentos; por isso cada rodada também dispara a próxima
     # (job "proxima", no fim). O agendamento fica como reserva, caso a corrente pare.
-    - cron: "17 * * * *"   # de hora em hora: coletar, processar e avisar
-    - cron: "17 11 * * 1"  # segundas, 8h17 de Brasília: relatório semanal
+    # O relatório semanal não tem agendamento próprio: a primeira rodada a partir de segunda,
+    # 11h UTC (8h de Brasília), manda o relatório (ver cmd_weekly em cli.py). O agendamento
+    # "17 11 * * 1" foi retirado porque o GitHub o atrasava de 10 a 21 horas.
+    - cron: "17 * * * *"   # de hora em hora: coletar, processar, avisar e, às segundas, o relatório
   workflow_dispatch:
     inputs:
       comando:
@@ -63,11 +65,7 @@ jobs:
           ACIDMOM_MODEL: ${{ vars.ACIDMOM_MODEL }}
         run: |
           set +e
-          if [ "${{ github.event.schedule }}" = "17 11 * * 1" ]; then
-            acidmom semanal
-          else
-            acidmom "${{ inputs.comando || 'rodar' }}"
-          fi
+          acidmom "${{ inputs.comando || 'rodar' }}"
           status=$?
           if [ "$status" -eq 3 ]; then
             echo "::error::Falha no envio de e-mail. Banco e mapa serão atualizados mesmo assim."

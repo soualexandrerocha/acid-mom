@@ -3,8 +3,10 @@
     acidmom coletar     baixa itens novos de todas as fontes
     acidmom processar   filtra, extrai com o Claude e junta em acidentes
     acidmom avisar      envia e-mail para cada acidente muito grave ainda não avisado
-    acidmom rodar       coletar + processar + avisar + mapa (o que o agendador chama)
-    acidmom semanal     envia o relatório dos últimos 7 dias
+    acidmom rodar       coletar + processar + avisar + mapa (o que o agendador chama);
+                        às segundas, a partir das 11h UTC, também manda o relatório semanal
+                        se ele ainda não saiu nesta semana
+    acidmom semanal     envia o relatório dos últimos 7 dias agora (mesmo se já saiu)
     acidmom mapa        gera a página do mapa (site/index.html)
     acidmom reler       devolve para a fila os itens que deram erro desde --desde e faz uma rodada
     acidmom reagrupar-teste  mostra quais acidentes desde --desde são repetições, sem mudar nada
@@ -16,7 +18,7 @@ import logging
 import os
 import sys
 import tomllib
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import anthropic
 
@@ -160,8 +162,55 @@ def cmd_alert(conn) -> None:
     log.info("Avisos de acidente muito grave: %d", notify.send_alerts(conn))
 
 
-def cmd_weekly(conn) -> None:
-    notify.send_email(*notify.weekly_report(conn))
+# Segunda-feira, 11h UTC (8h de Brasília): a partir daí o relatório da semana está "na hora".
+WEEKLY_WEEKDAY = 0
+WEEKLY_HOUR_UTC = 11
+
+
+def weekly_monday(now: datetime) -> date:
+    """Segunda-feira da semana de `now` (UTC)."""
+    today = now.astimezone(timezone.utc).date()
+    return today - timedelta(days=today.weekday())
+
+
+def weekly_due(conn, now: datetime) -> date | None:
+    """Devolve a segunda-feira da semana se o relatório já está na hora e ainda não saiu; senão None.
+
+    O relatório saía só pelo agendamento "17 11 * * 1", que o GitHub chegou a atrasar de 10 a 21 horas
+    (em 2026 ele saiu, por exemplo, em 28/12 às 22:17 UTC e em 15/12, terça, às 08:45 UTC). Agora
+    a rodada de hora em hora manda o relatório quando ele estiver na hora, e esta tabela impede repetir.
+    """
+    now = now.astimezone(timezone.utc)
+    monday = weekly_monday(now)
+    start = datetime(monday.year, monday.month, monday.day, WEEKLY_HOUR_UTC, tzinfo=timezone.utc)
+    if now < start:
+        return None
+    sent = conn.execute("SELECT 1 FROM weekly_sent WHERE week = ?", (monday.isoformat(),)).fetchone()
+    return None if sent else monday
+
+
+def cmd_weekly(conn, *, only_if_due: bool = False, now: datetime | None = None) -> bool:
+    """Envia o relatório semanal. Com only_if_due, só envia se estiver na hora e ainda não saiu.
+
+    O período termina na segunda-feira da semana, mesmo que o envio atrase para terça.
+    Devolve True quando o e-mail foi aceito pelo servidor.
+    """
+    now = now or datetime.now(timezone.utc)
+    if only_if_due:
+        monday = weekly_due(conn, now)
+        if monday is None:
+            return False
+        as_of = monday
+    else:
+        monday = weekly_monday(now)
+        as_of = now.astimezone(timezone.utc).date()
+    if not notify.send_email(*notify.weekly_report(conn, as_of=as_of)):
+        return False
+    conn.execute("INSERT OR REPLACE INTO weekly_sent (week, sent_at) VALUES (?, datetime('now'))",
+                 (monday.isoformat(),))
+    conn.commit()
+    log.info("Relatório semanal enviado (semana de %s, período até %s)", monday, as_of)
+    return True
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -218,6 +267,14 @@ def main(argv: list[str] | None = None) -> None:
         except Exception:
             log.exception("FALHA NO E-MAIL: o envio não funcionou. Os avisos que não saíram "
                           "serão tentados de novo na próxima rodada.")
+            email_failed = True
+    if args.comando == "rodar":
+        # O relatório semanal sai na primeira rodada a partir de segunda 11h UTC. Se o e-mail
+        # falhar, ele não é marcado como enviado e a rodada seguinte tenta de novo.
+        try:
+            cmd_weekly(conn, only_if_due=True)
+        except Exception:
+            log.exception("FALHA NO E-MAIL: o relatório semanal não saiu; a próxima rodada tenta de novo.")
             email_failed = True
     if args.comando in ("mapa", "rodar"):
         log.info("Mapa gerado em %s", site.build_page(conn, args.site))
